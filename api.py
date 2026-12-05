@@ -1,336 +1,167 @@
 from __future__ import annotations
 
-import asyncio
 import os
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List
+from threading import BoundedSemaphore
+from typing import Any
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from bias_checker import detect_biases
-from domain_config import ALL_LENSES
-from literature import run_evidence_scan
+from domain_config import ALL_LENSES, LEGACY_BOTH, LENSES, SOURCES, requires_expert_verification
+from literature import build_snapshot, retrieve
 from logger import get_logger
-from models import EvidencePayload, PromptPayload, ScanResult, SnapshotModel
+from models import EvidencePayload, LensMatrixEntry, PromptPayload, ScanResult, SnapshotModel
 from prompt_builder import build_evidence_aware_prompts
 from query_builder import build_refined_query
 
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.6.0"
 SERVICE_NAME = "EcoSentia Evidence API"
 
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
-MAX_WORKERS = int(os.getenv("ECOSENTIA_MAX_WORKERS", "5"))
-LENS_SCAN_TIMEOUT = int(os.getenv("ECOSENTIA_LENS_TIMEOUT", "180"))
-
-log = get_logger(__name__, level=LOG_LEVEL)
-
-
-def _parse_allowed_origins() -> List[str]:
-    raw = os.getenv(
-        "ECOSENTIA_ALLOWED_ORIGINS",
-        "http://localhost:8501,http://127.0.0.1:8501",
-    ).strip()
-
-    if not raw:
-        return []
-
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
-    if "*" in parts:
-        return ["*"]
-    return parts
-
-
-ALLOWED_ORIGINS = _parse_allowed_origins()
-
+load_dotenv()
+log = get_logger(__name__, level=os.getenv("LOG_LEVEL", "INFO"))
+MAX_WORKERS = max(1, int(os.getenv("ECOSENTIA_MAX_WORKERS", "5")))
+_scan_slots = BoundedSemaphore(MAX_WORKERS)
+_allowed_origins = [
+    origin.strip() for origin in os.getenv(
+        "ECOSENTIA_ALLOWED_ORIGINS", "http://localhost:8501,http://127.0.0.1:8501"
+    ).split(",") if origin.strip()
+]
 app = FastAPI(title=SERVICE_NAME, version=APP_VERSION)
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS if ALLOWED_ORIGINS else ["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
+    allow_origins=_allowed_origins,
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
-_executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+
+def _selection(payload: EvidencePayload) -> list[str]:
+    if payload.sources is not None:
+        return payload.sources
+    if payload.source == "Both":
+        return list(LEGACY_BOTH)
+    if payload.source == "All":
+        return list(SOURCES)
+    return [payload.source]
 
 
-def _resolve_mode(payload: EvidencePayload) -> str:
-    return (payload.domain_mode or payload.preset or "fog").strip().lower()
-
-
-def _build_query_from_payload(
-    payload: EvidencePayload,
-    lens_override: str | None = None,
-) -> str:
+def _query(payload: EvidencePayload) -> str:
     return build_refined_query(
-        preset=payload.preset,
-        project=payload.project,
-        claim=payload.claim,
-        lens=lens_override or payload.lens,
-        domain_mode=_resolve_mode(payload),
-        biological_model=payload.biological_model or "",
-        target_function=payload.target_function or "",
-        application_context=payload.application_context or "",
-        mechanism_keywords=payload.mechanism_keywords or "",
-        exclude_terms=payload.exclude_terms or "",
+        preset=payload.preset, project=payload.project, claim=payload.claim, lens=payload.lens,
+        domain_mode=payload.domain_mode, biological_model=payload.biological_model or "",
+        target_function=payload.target_function or "", application_context=payload.application_context or "",
+        mechanism_keywords=payload.mechanism_keywords or "", exclude_terms=payload.exclude_terms or "",
     )
 
 
-def _run_scan(
-    payload: EvidencePayload,
-    query_text: str,
-    lens_override: str | None = None,
-) -> Dict[str, Any]:
-    mode = _resolve_mode(payload)
-    lens = lens_override or payload.lens
-
-    return run_evidence_scan(
-        query=query_text,
-        source=payload.source,
-        max_results=payload.max_results,
-        claim_text=payload.claim,
-        preset=mode,
-        lens=lens,
-        exclude_terms=payload.exclude_terms or "",
-    )
-
-
-def _timeout_result(timeout_seconds: int) -> Dict[str, Any]:
-    return {
-        "support_level": "none",
-        "detected_biases": [],
-        "query_used": "",
-        "error": f"Timeout ({timeout_seconds}s)",
-    }
-
-
-def _error_result(message: str) -> Dict[str, Any]:
-    return {
-        "support_level": "none",
-        "detected_biases": [],
-        "query_used": "",
-        "error": message,
-    }
-
-
-def _scan_single_lens(
-    payload: EvidencePayload,
-    lens: str,
-    mode: str,
-    shared_query: str | None = None,   
-) -> Dict[str, Any]:
+def _retrieve(payload: EvidencePayload, query: str) -> tuple[list[dict], dict]:
+    if not _scan_slots.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503, detail="The literature service is busy. Wait a few seconds and retry.",
+            headers={"Retry-After": "3"},
+        )
     try:
-        if shared_query:
-            refined_query = shared_query
-        else:
-            refined_query = _build_query_from_payload(payload, lens_override=lens)
-
-        snapshot_raw = run_evidence_scan(
-            query=refined_query,
-            source=payload.source,
-            max_results=payload.max_results,   
-            claim_text=payload.claim,
-            preset=mode,
-            lens=lens,
-            exclude_terms=payload.exclude_terms or "",
-        )
-
-        biases = detect_biases(payload.claim, lens=lens)
-
-        return {
-            "support_level": snapshot_raw.get("support_level", "none"),
-            "detected_biases": biases,
-            "query_used": refined_query,
-            "error": None,
-        }
-
-    except Exception as exc:
-        log.exception(
-            "Lens scan failed",
-            extra={"lens": lens, "error": str(exc)},
-        )
-        return _error_result(str(exc))
+        return retrieve(query, _selection(payload), payload.max_results)
+    finally:
+        _scan_slots.release()
 
 
-@app.on_event("startup")
-def startup_event() -> None:
-    log.info(
-        "EcoSentia API starting",
-        extra={
-            "version": APP_VERSION,
-            "max_workers": MAX_WORKERS,
-            "lens_scan_timeout": LENS_SCAN_TIMEOUT,
-            "allowed_origins": ALLOWED_ORIGINS,
-        },
+def _analyse(payload: EvidencePayload, lens: str, query: str, snapshot: SnapshotModel) -> LensMatrixEntry:
+    label, question, stronger, weaker, action, boundary, _ = LENSES[lens]
+    screened = [
+        record for record in snapshot.top_records
+        if record.matched_lens_terms and record.matched_claim_terms
+    ]
+    uncertainty = (
+        "Text contains terms from the claim and this lens. Check the study design, measurements, comparators "
+        "and applicability in the article."
+        if screened else
+        "No record in the reviewed set shares terms with both the claim and this lens. Screen the full pool "
+        "or run a dedicated search using the lens question."
     )
-
-
-@app.on_event("shutdown")
-def shutdown_event() -> None:
-    log.info("EcoSentia API shutting down")
-    _executor.shutdown(wait=False, cancel_futures=True)
+    if snapshot.retrieval_status in ("unavailable", "partial"):
+        uncertainty += " Source coverage was incomplete."
+    next_steps = []
+    missing = [
+        label for value, label in (
+            (payload.biological_model, "organism or biological model"),
+            (payload.target_function, "measurable target function"),
+            (payload.application_context, "operating conditions"),
+        ) if not value
+    ]
+    if missing:
+        next_steps.append(f"Write down the {', '.join(missing)} explicitly or mark each unknown.")
+    if screened:
+        next_steps.append(
+            f"Open “{screened[0].title}”. Record the relevant passage, what was measured and the conditions."
+        )
+    next_steps.append(action)
+    return LensMatrixEntry(
+        label=label, question=question, stronger_evidence=stronger, weaker_evidence=weaker,
+        boundary=boundary, expert_review_required=requires_expert_verification(lens),
+        human_actions=next_steps, evidence_ids=[record.id for record in screened],
+        evidence_matches={record.id: record.matched_lens_terms for record in screened},
+        uncertainty=uncertainty, detected_biases=detect_biases(payload.claim, lens=lens),
+        query_used=query, support_level=snapshot.support_level,
+        error=snapshot.summary if snapshot.retrieval_status == "unavailable" else None,
+    )
 
 
 @app.get("/")
-def root() -> Dict[str, Any]:
-    return {
-        "ok": True,
-        "service": SERVICE_NAME,
-        "version": APP_VERSION,
-    }
+def root() -> dict:
+    return {"ok": True, "service": SERVICE_NAME, "version": APP_VERSION}
 
 
 @app.get("/health")
-def health() -> Dict[str, Any]:
+def health() -> dict:
     return {
-        "ok": True,
-        "service": SERVICE_NAME,
-        "version": APP_VERSION,
+        **root(), "lenses": ALL_LENSES, "sources": SOURCES,
         "config": {
             "max_workers": MAX_WORKERS,
-            "lens_scan_timeout_sec": LENS_SCAN_TIMEOUT,
-            "log_level": LOG_LEVEL,
-            "allowed_origins": ALLOWED_ORIGINS,
             "ncbi_api_key_configured": bool(os.getenv("NCBI_API_KEY")),
+            "openalex_api_key_configured": bool(os.getenv("OPENALEX_API_KEY")),
             "ecosentia_email_configured": bool(os.getenv("ECOSENTIA_EMAIL")),
         },
-        "lenses": ALL_LENSES,
     }
 
 
 @app.post("/evidence/refine-query")
-def refine_query(payload: EvidencePayload) -> Dict[str, Any]:
-    try:
-        refined = _build_query_from_payload(payload)
-        log.info("Query refined")
-        return {
-            "ok": True,
-            "refined_query": refined,
-        }
-    except Exception as exc:
-        log.exception("refine-query failed", extra={"error": str(exc)})
-        raise HTTPException(
-            status_code=500,
-            detail={"stage": "refine-query", "message": str(exc)},
-        ) from exc
+def refine_query(payload: EvidencePayload) -> dict:
+    return {"ok": True, "refined_query": _query(payload)}
 
 
 @app.post("/evidence/scan", response_model=ScanResult)
 def scan(payload: EvidencePayload) -> ScanResult:
-    try:
-        query_text = (payload.query_text or "").strip() or _build_query_from_payload(payload)
-        snapshot_raw = _run_scan(payload, query_text=query_text)
-        snapshot = SnapshotModel(**snapshot_raw)
-
-        log.info(
-            "Scan complete",
-            extra={
-                "support_level": snapshot.support_level,
-                "combined_count": snapshot.combined_count,
-                "direct_hits": snapshot.direct_hits,
-            },
-        )
-
-        return ScanResult(
-            ok=True,
-            query_text=query_text,
-            snapshot=snapshot,
-        )
-
-    except Exception as exc:
-        log.exception("scan failed", extra={"error": str(exc)})
-        raise HTTPException(
-            status_code=500,
-            detail={"stage": "scan", "message": str(exc)},
-        ) from exc
+    query = payload.query_text or _query(payload)
+    records, statuses = _retrieve(payload, query)
+    snapshot = build_snapshot(records, statuses, payload.claim, payload.lens, payload.max_results)
+    return ScanResult(ok=snapshot.retrieval_status != "unavailable", query_text=query, snapshot=snapshot)
 
 
 @app.post("/evidence/prompts")
-def prompts(payload: PromptPayload) -> Dict[str, Any]:
-    try:
-        result = build_evidence_aware_prompts(
-            preset=payload.preset,
-            lens=payload.lens,
-            claim=payload.claim,
-            query_text=payload.query_text,
-            snapshot=payload.snapshot,
-        )
-
-        log.info(
-            "Prompts generated",
-            extra={
-                "lens": payload.lens,
-                "support_level": result.get("support_level", "none"),
-            },
-        )
-
-        return {
-            "ok": True,
-            "prompts": result,
-        }
-
-    except Exception as exc:
-        log.exception("prompts failed", extra={"error": str(exc)})
-        raise HTTPException(
-            status_code=500,
-            detail={"stage": "prompts", "message": str(exc)},
-        ) from exc
+def prompts(payload: PromptPayload) -> dict:
+    result = build_evidence_aware_prompts(
+        payload.preset, payload.lens, payload.claim, payload.query_text, payload.snapshot,
+    )
+    return {"ok": True, "prompts": result}
 
 
 @app.post("/evidence/scan-all-lenses")
-async def scan_all_lenses(payload: EvidencePayload) -> Dict[str, Any]:
-    mode = _resolve_mode(payload)
-    matrix: Dict[str, Any] = {}
-
-    shared_query = (payload.query_text or "").strip() or _build_query_from_payload(payload)
-
-    try:
-        claim_preview = payload.claim[:80] if payload.claim else ""
-        log.info(
-            "Starting multi-lens scan",
-            extra={"claim_preview": claim_preview, "mode": mode},
-        )
-
-        loop = asyncio.get_running_loop()
-        futures = {
-            lens: loop.run_in_executor(
-                _executor, _scan_single_lens, payload, lens, mode, shared_query  
-            )
-            for lens in ALL_LENSES
-        }
-
-        for lens, future in futures.items():
-            try:
-                result = await asyncio.wait_for(future, timeout=LENS_SCAN_TIMEOUT)
-                matrix[lens] = result
-            except asyncio.TimeoutError:
-                log.warning(
-                    "Lens scan timeout",
-                    extra={"lens": lens, "timeout": LENS_SCAN_TIMEOUT},
-                )
-                matrix[lens] = _timeout_result(LENS_SCAN_TIMEOUT)
-            except Exception as exc:
-                log.exception(
-                    "Lens scan unexpected failure",
-                    extra={"lens": lens, "error": str(exc)},
-                )
-                matrix[lens] = _error_result(str(exc))
-
-        log.info(
-            "Multi-lens scan complete",
-            extra={"lens_count": len(matrix)},
-        )
-
-        return {
-            "ok": True,
-            "lens_matrix": matrix,
-        }
-
-    except Exception as exc:
-        log.exception("scan-all-lenses failed", extra={"error": str(exc)})
-        raise HTTPException(
-            status_code=500,
-            detail={"stage": "scan-all-lenses", "message": str(exc)},
-        ) from exc
+def scan_all_lenses(payload: EvidencePayload) -> dict[str, Any]:
+    query = payload.query_text or _query(payload)
+    records, statuses = _retrieve(payload, query)
+    selection = payload.lenses or ALL_LENSES
+    snapshot = build_snapshot(records, statuses, payload.claim, "", max(len(records), 1))
+    matrix = {}
+    for lens in selection:
+        lens_snapshot = build_snapshot(records, statuses, payload.claim, lens, max(len(records), 1))
+        matrix[lens] = _analyse(payload, lens, query, lens_snapshot).model_dump()
+    log.info("Literature scan: status=%s unique_records=%d lenses=%d",
+             snapshot.retrieval_status, len(records), len(selection))
+    return {
+        "ok": snapshot.retrieval_status != "unavailable", "claim": payload.claim,
+        "query_text": query, "pathway": payload.pathway, "snapshot": snapshot.model_dump(),
+        "lens_matrix": matrix,
+    }
