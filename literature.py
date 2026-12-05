@@ -1,286 +1,317 @@
-# literature.py
-"""
-Literature retrieval and scoring engine.
-Fetches from PubMed (esearch + efetch for abstracts) and OpenAlex.
-"""
+"""Retrieve literature once and screen the shared records through each lens."""
 
+import hashlib
 import os
 import re
 import time
-from typing import List, Dict, Any
+from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
+from html import unescape
+from threading import Lock
+from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
-from domain_config import LENS_TERMS, get_positive_terms, get_negative_terms
+from domain_config import LEGACY_BOTH, LENS_TERMS, SOURCES, VALIDATION_STATUS
+from evidence_utils import classify_support_level, rank_record
 from logger import get_logger
+from models import SnapshotModel
 
 log = get_logger(__name__)
 
-PUBMED_ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-PUBMED_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
-OPENALEX_WORKS = "https://api.openalex.org/works"
+NCBI = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+EUROPE_PMC = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+OPENALEX = "https://api.openalex.org/works"
+CROSSREF = "https://api.crossref.org/works"
+HTTP_RETRY_STATUS = {429, 500, 502, 503, 504}
+SOURCE_BUDGET = 18.0
+_pubmed_lock = Lock()
+_next_pubmed_request = 0.0
 
-ECOSENTIA_EMAIL = os.getenv("ECOSENTIA_EMAIL", "ecosentia@example.com")
-NCBI_API_KEY = os.getenv("NCBI_API_KEY", "")
 
-_PUBMED_DELAY = 0.34 if not NCBI_API_KEY else 0.1
+class SourceUnavailable(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
-def _clean(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "")).strip()
 
-def _tokens(text: str) -> List[str]:
-    return re.findall(r"[a-z0-9\-]+", (text or "").lower())
+def _clean(text: str | None) -> str:
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]{1,200}>", "", text or ""))).strip()
 
-def _term_hits(text: str, terms: List[str]) -> List[str]:
-    txt = (text or "").lower()
-    return [t for t in terms if t.lower() in txt]
 
-def _jaccard(a: List[str], b: List[str]) -> float:
-    sa, sb = set(a), set(b)
-    if not sa or not sb:
-        return 0.0
-    return len(sa & sb) / len(sa | sb)
+def _year(value) -> int | None:
+    match = re.search(r"\b(?:18|19|20)\d{2}\b", str(value))
+    return int(match.group()) if match else None
 
-def _session() -> requests.Session:
-    s = requests.Session()
-    retry = Retry(
-        total=3, connect=2, read=2,
-        backoff_factor=1.0,
-        status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET"],
-    )
-    s.mount("http://", HTTPAdapter(max_retries=retry))
-    s.mount("https://", HTTPAdapter(max_retries=retry))
-    s.headers["User-Agent"] = "EcoSentia/0.3 (academic-prototype)"
-    return s
 
-def _fetch_pubmed(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
-    session = _session()
-    params = {
-        "db": "pubmed",
-        "term": query,
-        "retmode": "json",
-        "retmax": max_results,
-        "sort": "relevance",
-    }
-    if NCBI_API_KEY:
-        params["api_key"] = NCBI_API_KEY
+def _doi(value: str | None) -> str:
+    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "",
+                  (value or "").strip().lower())
 
-    r = session.get(PUBMED_ESEARCH, params=params, timeout=20)
-    r.raise_for_status()
-    data = r.json()
-    pmids = (data.get("esearchresult") or {}).get("idlist") or []
 
-    if not pmids:
-        log.info("PubMed: 0 results for query")
-        return []
-
-    log.info(f"PubMed: found {len(pmids)} PMIDs")
-    time.sleep(_PUBMED_DELAY)
-
-    fetch_params = {
-        "db": "pubmed",
-        "id": ",".join(pmids),
-        "retmode": "xml",
-        "rettype": "abstract",
-    }
-    if NCBI_API_KEY:
-        fetch_params["api_key"] = NCBI_API_KEY
-
-    rf = session.get(PUBMED_EFETCH, params=fetch_params, timeout=25)
-    rf.raise_for_status()
-
-    return _parse_pubmed_xml(rf.text, pmids)
-
-def _parse_pubmed_xml(xml_text: str, pmids: List[str]) -> List[Dict[str, Any]]:
-    records = []
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as e:
-        log.error(f"PubMed XML parse error: {e}")
-        return []
-
-    for article in root.findall(".//PubmedArticle"):
-        pmid_el = article.find(".//PMID")
-        pmid = pmid_el.text if pmid_el is not None else ""
-
-        title_el = article.find(".//ArticleTitle")
-        title = _clean(title_el.text if title_el is not None else "")
-
-        abstract_parts = []
-        for abs_el in article.findall(".//AbstractText"):
-            label = abs_el.get("Label", "")
-            text = "".join(abs_el.itertext())
-            if label:
-                abstract_parts.append(f"{label}: {text}")
-            else:
-                abstract_parts.append(text)
-        abstract = _clean(" ".join(abstract_parts))
-
-        year = None
-        year_el = article.find(".//PubDate/Year")
-        if year_el is not None and year_el.text:
-            try:
-                year = int(year_el.text)
-            except ValueError:
-                pass
-        if year is None:
-            medline_el = article.find(".//MedlineDate")
-            if medline_el is not None and medline_el.text:
-                m = re.search(r"(19|20)\d{2}", medline_el.text)
-                if m:
-                    year = int(m.group(0))
-
-        records.append({
-            "id": pmid,
-            "title": title,
-            "abstract": abstract,
-            "source": "pubmed",
-            "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
-            "year": year,
-        })
-
-    log.info(f"PubMed XML parsed: {len(records)} records with abstracts")
-    return records
-
-def _fetch_openalex(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
-    session = _session()
-    params = {
-        "search": query,
-        "per_page": max_results,
-        "mailto": ECOSENTIA_EMAIL,
-    }
-    r = session.get(OPENALEX_WORKS, params=params, timeout=20)
-    r.raise_for_status()
-    results = r.json().get("results") or []
-
-    records = []
-    for work in results:
-        title = _clean(work.get("title", ""))
-        abstract = ""
-        inv = work.get("abstract_inverted_index")
-        if inv and isinstance(inv, dict):
-            positions = []
-            for word, idxs in inv.items():
-                for idx in idxs:
-                    positions.append((idx, word))
-            positions.sort()
-            abstract = " ".join(w for _, w in positions)
-
-        year = work.get("publication_year")
-        oa_id = work.get("id", "") or ""
-
-        records.append({
-            "id": oa_id.split("/")[-1] if oa_id else "",
-            "title": title,
-            "abstract": _clean(abstract),
-            "source": "openalex",
-            "url": oa_id,
-            "year": year,
-        })
-
-    log.info(f"OpenAlex: retrieved {len(records)} records")
-    return records
-
-_W_JACCARD = 0.40
-_W_POS_HIT = 0.12
-_W_LENS_HIT = 0.06
-_W_TITLE_BONUS = 0.08
-_W_NEG_PENALTY = 0.22
-_W_ABSTRACT_BONUS = 0.10
-
-_DIRECT_HIT_THRESHOLD = 0.42
-_DIRECT_HIT_MIN_POS = 2
-
-def _score_record(
-    record: Dict[str, Any],
-    claim_text: str,
-    preset: str,
-    lens: str,
-    exclude_terms: str = "",
-) -> Dict[str, Any]:
-    title = record.get("title", "")
-    abstract = record.get("abstract", "")
-    combined = f"{title}. {abstract}".lower()
-
-    claim_tokens = _tokens(claim_text)
-    doc_tokens = _tokens(combined)
-    sim = _jaccard(claim_tokens, doc_tokens)
-
-    pos_terms = get_positive_terms(preset)
-    neg_terms = get_negative_terms(preset)
-    l_terms = LENS_TERMS.get((lens or "").lower(), [])
-    extra_neg = [x.strip().lower() for x in re.split(r"[,\n;]+", exclude_terms or "") if x.strip()]
-
-    pos_hits = _term_hits(combined, pos_terms)
-    neg_hits = _term_hits(combined, neg_terms + extra_neg)
-    lens_hits = _term_hits(combined, l_terms)
-
-    title_lower = title.lower()
-    title_bonus = sum(_W_TITLE_BONUS for t in pos_terms[:12] if t.lower() in title_lower)
-    title_bonus = min(title_bonus, 0.30)
-
-    abstract_bonus = 0.0
-    if abstract and len(abstract) > 50:
-        abs_pos = _term_hits(abstract.lower(), pos_terms)
-        if len(abs_pos) >= 2:
-            abstract_bonus = _W_ABSTRACT_BONUS
-
-    pos_score = min(len(pos_hits), 5) * _W_POS_HIT
-    lens_score = min(len(lens_hits), 3) * _W_LENS_HIT
-    neg_penalty = min(len(neg_hits), 5) * _W_NEG_PENALTY
-
-    final = (_W_JACCARD * sim) + pos_score + lens_score + title_bonus + abstract_bonus - neg_penalty
-    final = max(0.0, min(final, 1.0))
-
-    is_direct = (
-        final >= _DIRECT_HIT_THRESHOLD
-        and len(pos_hits) >= _DIRECT_HIT_MIN_POS
-        and len(neg_hits) == 0
-    )
-
+def _record(title, abstract="", url="", year=None, doi="", pmid="", publication_type=""):
+    doi = _doi(doi)
     return {
-        **record,
-        "score": round(final, 3),
-        "matched_terms": sorted(set(pos_hits + lens_hits))[:8],
-        "is_direct_hit": is_direct,
+        "title": _clean(title),
+        "abstract": _clean(abstract),
+        "year": _year(year),
+        "doi": doi,
+        "pmid": str(pmid or ""),
+        "url": url or (f"https://doi.org/{quote(doi, safe='/')}" if doi else ""),
+        "publication_type": _clean(publication_type),
     }
 
-def _classify_support(scored: List[Dict[str, Any]]) -> str:
-    if not scored:
-        return "none"
-    direct = sum(1 for r in scored if r.get("is_direct_hit"))
-    top = scored[0].get("score", 0.0)
-    if direct >= 3 or top >= 0.75:
-        return "direct"
-    if direct >= 1 or top >= 0.55:
-        return "moderate"
-    if top >= 0.35:
-        return "indirect"
-    if top >= 0.15:
-        return "limited"
-    return "none"
 
-def _build_summary(scored: List[Dict[str, Any]], level: str) -> str:
-    if not scored:
-        return "No relevant records were retrieved."
-    direct = sum(1 for r in scored if r.get("is_direct_hit"))
-    terms = []
-    for r in scored[:3]:
-        terms.extend(r.get("matched_terms", []))
-    terms = list(dict.fromkeys(terms))[:5]
-    t_str = ", ".join(terms) if terms else "general domain concepts"
+def _pace_pubmed(deadline: float) -> None:
+    global _next_pubmed_request
+    with _pubmed_lock:
+        now = time.monotonic()
+        slot = max(now, _next_pubmed_request)
+        if slot + 0.5 >= deadline:
+            raise SourceUnavailable("timeout", "PubMed request window expired. Try again.")
+        interval = 0.11 if os.getenv("NCBI_API_KEY") else 0.36
+        _next_pubmed_request = slot + interval
+    if slot > now:
+        time.sleep(slot - now)
 
-    messages = {
-        "direct": f"Strong relevance. {direct} direct-hit record(s). Key concepts: {t_str}.",
-        "moderate": f"Moderate relevance with {direct} direct hit(s). Matched: {t_str}.",
-        "indirect": f"Partial relevance; direct support limited. Related: {t_str}.",
-        "limited": "Weak relevance. Most records are peripheral to the claim.",
+
+def _retry_after(value: str | None, fallback: float) -> float:
+    if value:
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            try:
+                return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                return fallback
+    return fallback
+
+
+def _get(session, url, params, deadline, *, pubmed=False):
+    for attempt in range(2):
+        if pubmed:
+            _pace_pubmed(deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            raise SourceUnavailable("timeout", "Source timed out. Try again.")
+        pause = 0.4
+        try:
+            response = session.get(
+                url, params=params,
+                timeout=(min(2.5, remaining / 3), min(4.5, remaining * 2 / 3)),
+            )
+        except (requests.Timeout, requests.ConnectionError):
+            last_error = SourceUnavailable("connection", "Could not reach this source. Try again.")
+        else:
+            status = response.status_code
+            if status < 400:
+                return response
+            if status == 429:
+                last_error = SourceUnavailable("rate_limited", "Source rate limit reached. Retry later.")
+            elif status in (401, 403):
+                raise SourceUnavailable("access_denied", "Source denied access. Check service credentials or use another source.")
+            elif status in HTTP_RETRY_STATUS:
+                last_error = SourceUnavailable("upstream_error", f"Source returned HTTP {status}. Try again.")
+            else:
+                raise SourceUnavailable("request_rejected", f"Source rejected this query (HTTP {status}).")
+            pause = _retry_after(response.headers.get("Retry-After"), pause)
+        if attempt or not pause + 0.5 < deadline - time.monotonic():
+            raise last_error
+        time.sleep(pause)
+
+
+def _fetch_pubmed(session, query, limit, deadline):
+    identity = {"tool": "EcoSentia"}
+    if email := os.getenv("ECOSENTIA_EMAIL"):
+        identity["email"] = email
+    if key := os.getenv("NCBI_API_KEY"):
+        identity["api_key"] = key
+    result = _get(
+        session, f"{NCBI}/esearch.fcgi",
+        {**identity, "db": "pubmed", "term": query, "retmode": "json",
+         "retmax": limit, "sort": "relevance"},
+        deadline, pubmed=True,
+    ).json()
+    ids = result["esearchresult"]["idlist"]
+    if not ids:
+        return []
+    response = _get(
+        session, f"{NCBI}/efetch.fcgi",
+        {**identity, "db": "pubmed", "id": ",".join(ids), "retmode": "xml"},
+        deadline, pubmed=True,
+    )
+    root = ET.fromstring(response.content)
+    if root.tag != "PubmedArticleSet" or root.find(".//ERROR") is not None:
+        raise ValueError("Unexpected PubMed response.")
+    articles = []
+    for item in root.findall(".//PubmedArticle"):
+        pmid = item.findtext("./MedlineCitation/PMID", "")
+        title = item.find("./MedlineCitation/Article/ArticleTitle")
+        abstract = " ".join(
+            " ".join(filter(None, (part.get("Label"), "".join(part.itertext()))))
+            for part in item.findall("./MedlineCitation/Article/Abstract/AbstractText")
+        )
+        articles.append(_record(
+            "".join(title.itertext()) if title is not None else "", abstract,
+            f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else "",
+            item.findtext(".//PubDate/Year") or item.findtext(".//PubDate/MedlineDate"),
+            item.findtext('.//ArticleId[@IdType="doi"]'), pmid,
+            ", ".join(part.text for part in item.findall(".//PublicationType") if part.text),
+        ))
+    if not articles:
+        raise ValueError("PubMed returned no article metadata for the matching IDs.")
+    return articles
+
+
+def _fetch_europe_pmc(session, query, limit, deadline):
+    data = _get(session, EUROPE_PMC, {
+        "query": query, "pageSize": limit, "resultType": "core", "format": "json",
+    }, deadline).json()
+    return [
+        _record(
+            item.get("title"), item.get("abstractText"),
+            f"https://europepmc.org/article/{item['source']}/{item['id']}",
+            item.get("pubYear"), item.get("doi"),
+            item.get("pmid") or (item["id"] if item["source"] == "MED" else ""),
+            ", ".join((item.get("pubTypeList") or {}).get("pubType") or []),
+        )
+        for item in data["resultList"]["result"]
+    ]
+
+
+def _fetch_openalex(session, query, limit, deadline):
+    params = {"search": query, "per_page": limit}
+    if key := os.getenv("OPENALEX_API_KEY"):
+        params["api_key"] = key
+    results = _get(session, OPENALEX, params, deadline).json()["results"]
+    records = []
+    for item in results:
+        index = item.get("abstract_inverted_index") or {}
+        words = sorted(
+            (position, word) for word, positions in index.items() for position in positions
+        )
+        pmid = (item.get("ids") or {}).get("pmid") or ""
+        records.append(_record(
+            item.get("title"), " ".join(word for _, word in words),
+            item.get("id"), item.get("publication_year"), item.get("doi"),
+            pmid.rstrip("/").rsplit("/", 1)[-1], item.get("type"),
+        ))
+    return records
+
+
+def _fetch_crossref(session, query, limit, deadline):
+    params = {"query.bibliographic": query, "rows": limit}
+    if email := os.getenv("ECOSENTIA_EMAIL"):
+        params["mailto"] = email
+    results = _get(session, CROSSREF, params, deadline).json()["message"]["items"]
+    return [
+        _record(
+            (item.get("title") or [""])[0], item.get("abstract"), item.get("URL"),
+            (item.get("published") or {}).get("date-parts"),
+            item.get("DOI"), publication_type=item.get("type"),
+        )
+        for item in results
+    ]
+
+
+def _provider_query(source: str, query: str) -> str:
+    if source != "Crossref":
+        return query
+    positive = re.split(r"\s+NOT\s+", query, maxsplit=1)[0]
+    # Crossref uses ranked bibliographic keywords. Use one phrase per OR group.
+    preferred = [re.split(r"\s+OR\s+", group, maxsplit=1)[0] for group in re.split(r"\s+AND\s+", positive)]
+    return " ".join(re.sub(r'[()"*]', '', term).strip() for term in preferred).strip() or positive
+
+
+def _fetch_source(source, query, limit):
+    fetchers = {
+        "PubMed": _fetch_pubmed, "Europe PMC": _fetch_europe_pmc,
+        "OpenAlex": _fetch_openalex, "Crossref": _fetch_crossref,
     }
-    return messages.get(level, "No meaningful relevance detected.")
+    query = _provider_query(source, query)
+    try:
+        with requests.Session() as session:
+            session.headers["User-Agent"] = "EcoSentia/0.6 (literature screening)"
+            records = fetchers[source](session, query, limit, time.monotonic() + SOURCE_BUDGET)
+        records = [record for record in records if record["title"]]
+        for record in records:
+            record["source"] = source.lower()
+            record["sources"] = [source]
+        return records, {
+            "status": "ok" if records else "no_results", "count": len(records), "query": query,
+        }
+    except SourceUnavailable as exc:
+        code, detail = exc.code, str(exc)
+    except (ValueError, KeyError, TypeError, ET.ParseError):
+        code, detail = "invalid_response", "Source response could not be read. Try again or choose another source."
+    except requests.RequestException:
+        code, detail = "connection", "Could not reach this source. Try again."
+    log.warning("Literature source %s unavailable (%s)", source, code)
+    return [], {"status": "unavailable", "count": 0, "query": query, "code": code, "detail": detail}
+
+
+def _deduplicate(records):
+    unique = []
+    for record in records:
+        title_key = re.sub(r"\W+", "", record["title"].casefold())
+        match = next((
+            item for item in unique
+            if (record["doi"] and record["doi"] == item["doi"])
+            or (record["pmid"] and record["pmid"] == item["pmid"])
+            or (
+                title_key == re.sub(r"\W+", "", item["title"].casefold())
+                and (not item["doi"] or not record["doi"])
+                and (item["year"] == record["year"] or None in (item["year"], record["year"]))
+            )
+        ), None)
+        if match is None:
+            unique.append(record.copy())
+            continue
+        match["sources"] = list(dict.fromkeys(match["sources"] + record["sources"]))
+        for key in ("doi", "pmid", "url", "year", "publication_type"):
+            match[key] = match[key] or record[key]
+        if len(record["abstract"]) > len(match["abstract"]):
+            match["abstract"] = record["abstract"]
+
+    for item in unique:
+        fallback = hashlib.sha256(f"{item['title']}:{item['year']}".encode()).hexdigest()[:16]
+        item["id"] = item["doi"] or (f"pmid:{item['pmid']}" if item["pmid"] else fallback)
+        item["excerpt"] = item["abstract"][:500]
+        item["validation_status"] = VALIDATION_STATUS
+    return unique
+
+
+def retrieve(query: str, sources: list[str], max_results: int) -> tuple[list[dict], dict]:
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        futures = {source: pool.submit(_fetch_source, source, query, max_results) for source in sources}
+        results = {source: future.result() for source, future in futures.items()}
+    return _deduplicate([record for records, _ in results.values() for record in records]), {
+        source: status for source, (_, status) in results.items()
+    }
+
+
+def build_snapshot(records: list[dict], sources: dict, claim: str, lens: str, limit: int) -> SnapshotModel:
+    ranked = [rank_record(record, claim, LENS_TERMS.get(lens, [])) for record in records]
+    ranked.sort(key=lambda record: (-record["score"], record["title"].casefold()))
+    unavailable = sum(result["status"] == "unavailable" for result in sources.values())
+    if unavailable and unavailable == len(sources):
+        status, summary = "unavailable", "The selected sources could not be reached or read. Retry the scan."
+    elif unavailable:
+        status, summary = "partial", "Some sources were unavailable. Review the coverage before interpreting this scan."
+    elif not ranked:
+        status, summary = "no_results", "The selected sources returned no records. Try a broader query or other sources."
+    else:
+        status, summary = "complete", "Screen the retrieved titles and abstracts for relevance to the specific claim."
+    snapshot = SnapshotModel(
+        combined_count=len(ranked),
+        direct_hits=sum(record["is_direct_hit"] for record in ranked),
+        summary=summary, top_titles=[record["title"] for record in ranked[:limit]],
+        top_records=ranked[:limit], retrieval_status=status, source_results=sources,
+    )
+    snapshot.support_level = classify_support_level(snapshot)
+    return snapshot
+
 
 def run_evidence_scan(
     query: str,
@@ -290,56 +321,9 @@ def run_evidence_scan(
     preset: str = "fog",
     lens: str = "mechanism",
     exclude_terms: str = "",
-) -> Dict[str, Any]:
-    src = (source or "Both").lower()
-    log.info(f"Evidence scan: source={src}, preset={preset}, lens={lens}, max={max_results}")
-
-    pubmed_recs: List[Dict[str, Any]] = []
-    openalex_recs: List[Dict[str, Any]] = []
-
-    if src in ("both", "pubmed"):
-        try:
-            pubmed_recs = _fetch_pubmed(query, max_results)
-        except Exception as e:
-            log.warning(f"PubMed fetch failed: {e}")
-
-    if src in ("both", "openalex"):
-        try:
-            openalex_recs = _fetch_openalex(query, max_results)
-        except Exception as e:
-            log.warning(f"OpenAlex fetch failed: {e}")
-
-    all_recs = pubmed_recs + openalex_recs
-    log.info(f"Total records fetched: {len(all_recs)} (PubMed: {len(pubmed_recs)}, OpenAlex: {len(openalex_recs)})")
-
-    scored = [
-        _score_record(r, claim_text, preset, lens, exclude_terms)
-        for r in all_recs
-    ]
-    scored.sort(key=lambda x: x.get("score", 0), reverse=True)
-
-    direct_hits = sum(1 for r in scored if r.get("is_direct_hit"))
-    level = _classify_support(scored)
-    summary = _build_summary(scored, level)
-
-    top_records = [
-        {
-            "title": r.get("title", ""),
-            "source": r.get("source", ""),
-            "url": r.get("url", ""),
-            "year": r.get("year"),
-            "score": r.get("score"),
-            "is_direct_hit": r.get("is_direct_hit", False),
-            "matched_terms": r.get("matched_terms", []),
-        }
-        for r in scored[:max_results]
-    ]
-
-    return {
-        "combined_count": len(scored),
-        "direct_hits": direct_hits,
-        "support_level": level,
-        "summary": summary,
-        "top_titles": [r["title"] for r in top_records],
-        "top_records": top_records,
-    }
+) -> dict:
+    by_name = {item.casefold(): [item] for item in SOURCES}
+    by_name.update(both=list(LEGACY_BOTH), all=list(SOURCES))
+    selected = by_name[(source or "Both").casefold()]
+    records, statuses = retrieve(query, selected, max_results)
+    return build_snapshot(records, statuses, claim_text, lens, max_results).model_dump()

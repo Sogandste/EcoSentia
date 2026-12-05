@@ -20,6 +20,19 @@ def _contains_any(text: str, patterns: List[str]) -> bool:
                 return True
     return False
 
+LENS_RULES = {
+    "sustainability": (
+        "Environmental benefit assumed",
+        ["eco-friendly", "sustainable", "green", "zero impact", "environmentally friendly"],
+        "Identify a baseline and compare life-cycle burdens before accepting the environmental claim.",
+    ),
+    "evidence_quality": (
+        "Absolute performance wording",
+        ["always", "never fails", "guaranteed", "every surface", "at every scale", "proven"],
+        "Look for the conditions and comparator behind the strongest statement and check whether exceptions were tested.",
+    ),
+}
+
 BIAS_RULES = [
     {
         "bias": "Morphology Overreach",
@@ -85,6 +98,10 @@ def detect_biases(claim: str, lens: Optional[str] = None) -> List[Dict[str, str]
 
     if lens:
         lens_l = lens.lower()
+        if lens_l in LENS_RULES:
+            name, cues, explanation = LENS_RULES[lens_l]
+            if _contains_any(text, cues):
+                found.append({"bias": name, "explanation": explanation})
         if lens_l == "safety" and not _contains_any(text, ["safety", "toxic", "biocompat", "risk"]):
             found.append({
                 "bias": "Safety Lens Gap",

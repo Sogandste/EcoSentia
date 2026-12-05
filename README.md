@@ -7,8 +7,8 @@
 <br>
 
 [![Framework](https://img.shields.io/badge/Framework-Human--Centric-e59aa5?style=for-the-badge)](#ecosentia-framework)
-[![Evidence](https://img.shields.io/badge/Evidence-PubMed%20%7C%20OpenAlex-ebb184?style=for-the-badge)](#evidence-interpretation)
-[![Lenses](https://img.shields.io/badge/Analytical%20Lenses-Five-e3a377?style=for-the-badge)](#five-analytical-lenses)
+[![Evidence](https://img.shields.io/badge/Evidence-Four%20sources-ebb184?style=for-the-badge)](#evidence-interpretation)
+[![Lenses](https://img.shields.io/badge/Analytical%20Lenses-Nine-e3a377?style=for-the-badge)](#analytical-lenses)
 [![Status](https://img.shields.io/badge/Status-Research%20Prototype-c2c9d4?style=for-the-badge)](#research-status)
 [![License](https://img.shields.io/badge/License-MIT-d9dde5?style=for-the-badge)](#license)
 
@@ -34,7 +34,7 @@
 - [EcoSentia Framework](#ecosentia-framework)
 - [Why EcoSentia?](#why-ecosentia)
 - [Checkpoint Workflow](#checkpoint-workflow)
-- [Five Analytical Lenses](#five-analytical-lenses)
+- [Analytical Lenses](#analytical-lenses)
 - [Translation-Risk Flags](#translation-risk-flags)
 - [Structured Prompt Outputs](#structured-prompt-outputs)
 - [Interpretation States](#interpretation-states)
@@ -54,7 +54,7 @@
 - [Contributing](#contributing)
 - [Responsible Use](#responsible-use)
 - [License](#license)
-- [How Ecosentia Work](#how-ecosentia-work)
+- [Previous Checkpoint Walkthrough](#previous-checkpoint-walkthrough)
 
 
 
@@ -99,69 +99,32 @@ as a validated design proposition.
 
 ## Checkpoint Workflow
 
-The EcoSentia Checkpoint implements a five-step evaluation pipeline.
+The Checkpoint starts with a biological trait or a design challenge. Both paths
+lead to biological translation. Formulate a claim that links a mechanism and
+target function under stated conditions.
 
 ```mermaid
-%%{init: {
-  "theme": "base",
-  "themeVariables": {
-    "fontFamily": "Times New Roman, serif",
-    "primaryTextColor": "#20242b",
-    "lineColor": "#8f98a6",
-    "tertiaryColor": "#ffffff"
-  },
-  "flowchart": {
-    "curve": "basis",
-    "htmlLabels": true
-  }
-}}%%
-
 flowchart LR
-    C["Biomimetic<br/>Claim"] --> P["1. Pathway<br/>Classification"]
-    P --> E["2. Evidence<br/>Retrieval"]
-    E --> S["3. Support-Level<br/>Summary"]
-    S --> R["4. Multi-Lens<br/>Risk Screening"]
-    R --> H["5. Structured Human<br/>Interrogation"]
-    H --> O["Evidence-Aware<br/>Claim"]
-
-    style C fill:#d9dde5,stroke:#8f98a6,stroke-width:2px,color:#20242b
-    style P fill:#e59aa5,stroke:#b66f7a,stroke-width:2px,color:#20242b
-    style E fill:#ebb184,stroke:#be8053,stroke-width:2px,color:#20242b
-    style S fill:#e3a377,stroke:#b87547,stroke-width:2px,color:#20242b
-    style R fill:#c2c9d4,stroke:#8f98a6,stroke-width:2px,color:#20242b
-    style H fill:#e59aa5,stroke:#b66f7a,stroke-width:2px,color:#20242b
-    style O fill:#d9dde5,stroke:#8f98a6,stroke-width:2px,color:#20242b
+    B["Biology → Design"] --> F["Frame the claim"]
+    C["Challenge → Biology"] --> F
+    F --> S["Screen the literature"]
+    S --> R["Review the lenses"]
+    R --> E["Export your reasoning"]
 ```
 
-### 1. Pathway Classification
-
-Classifies the claim according to its apparent biomimetic reasoning pathway and
-identifies the assumptions that require closer examination.
-
-### 2. Evidence Retrieval
-
-Retrieves related scientific records through **PubMed** and **OpenAlex** to
-provide broad, cross-disciplinary literature coverage.
-
-### 3. Support-Level Summary
-
-Summarizes the volume and recency of related literature as a navigational
-signal. The support level does not measure scientific validity, study quality,
-functional performance, or safety.
-
-### 4. Multi-Lens Risk Screening
-
-Screens the claim through five analytical lenses to identify characteristic
-translation risks requiring human review.
-
-### 5. Structured Human Interrogation
-
-Generates prompts for evaluation, counter-analysis, uncertainty mapping, and
-claim redesign.
+1. **Frame the claim.** Identify the biological model, target function and
+   operating conditions. This gives you a claim that can be examined.
+2. **Screen the literature.** Run one scan for the selected lenses. PubMed,
+   Europe PMC, OpenAlex and Crossref contribute to a shared pool of deduplicated
+   records with source status and search provenance.
+3. **Review the lenses.** Follow the text matches, apply the lens criteria and
+   record the papers you inspected, open uncertainties and expert decisions.
+4. **Export your reasoning.** Save a printable HTML report, an evidence CSV or
+   the complete audit as JSON.
 
 ---
 
-## Five Analytical Lenses
+## Analytical Lenses
 
 | Lens | What it examines | Representative concern |
 |:---|:---|:---|
@@ -200,8 +163,8 @@ safety.
 
 ## Structured Prompt Outputs
 
-For each evaluated claim, the Checkpoint generates four complementary prompt
-types.
+For the selected lens, the Checkpoint provides four templates. Copy them into an
+external AI assistant or use them as a reading worksheet.
 
 <table>
 <tr>
@@ -248,7 +211,9 @@ automatic scientific authority.
 
 ## Interpretation States
 
-Checkpoint outputs can be organized into three human-readable states.
+These three states describe the framework’s original research vocabulary.
+In the current interface, the researcher records their assessment after
+screening references and reviewing the evidence criteria.
 
 | State | Meaning | Required interpretation |
 |:---|:---|:---|
@@ -262,6 +227,10 @@ verdicts or readiness classifications.
 ---
 
 ## Demonstration Cases
+
+The app includes worked examples based on published lotus self-cleaning and
+gecko adhesion studies, plus exercises on cactus-inspired fog collection and
+an overgeneralized adhesion claim.
 
 ### Passive Fog Harvesting
 
@@ -313,67 +282,30 @@ different domains.
 
 ## Evidence Interpretation
 
-The Checkpoint retrieves related records and summarizes evidence signals to
-support navigation and critical review.
+Titles and abstracts are screened for terms shared with the claim and the
+selected lenses. These keywords help readers find passages to inspect. To
+assess design validation, read the methods and results and check the same
+mechanism, target function, scale, operating conditions and comparator.
+Record what remains uncertain and what requires expert review.
 
-### What the support level represents
-
-The support-level heuristic primarily reflects:
-
-- The number of retrieved records
-- The number of apparently direct matches
-- The recency of related publications
-- The available literature under the selected search parameters
-
-### What the support level does not represent
-
-It does not independently measure:
-
-- Scientific validity
-- Methodological quality
-- Causal accuracy
-- Experimental reproducibility
-- Functional performance
-- Prototype readiness
-- Clinical effectiveness
-- Safety
-- Regulatory acceptability
-
-A large number of related publications does not validate the evaluated claim.
-A small number of retrieved records does not prove that the claim is false.
-
-Search results may vary because of query construction, terminology, database
-coverage, metadata quality, indexing updates, API availability, retrieval date,
-and result limits.
+The audit shows the outcome for each provider, distinguishing a completed
+search with zero records from a source outage. Query syntax and metadata
+coverage vary by provider. Crossref receives bibliographic keywords.
 
 ---
 
 ## Reproducible Evaluation
 
-For each reported run, record the following information:
+Use the full audit JSON to record the claim, pathway, translation inputs,
+query for each provider, result limit, retrieval time, source status, references
+and lens criteria. Include the references the researcher inspected and the
+reasoning behind each assessment. Comparisons should report differences in
+search settings and retrieval dates.
 
-- Complete input claim
-- Biological model
-- Application context
-- Target function
-- Mechanism keywords
-- Excluded terms
-- Selected pathway or preset
-- Data sources
-- Maximum results per source
-- Retrieval date and time
-- Total retrieved records
-- Direct matches
-- Support-level output
-- Flagged risks
-- Top retrieved records
-- Relevant exported outputs or time-stamped screenshots
-
-For comparative analyses, runs should use the same retrieval settings unless a
-difference is explicitly reported as a sensitivity analysis.
-
-External search results may change over time as PubMed and OpenAlex update their
-records and indexing systems.
+Run `python -m pytest -q` for the software regression suite. It exercises
+source outages, recovery, deduplication and traceability using simulated
+provider responses. Empirical validation requires reference cases and
+independent human assessment.
 
 ---
 
@@ -522,19 +454,29 @@ pip install -r requirements.txt
 
 ### Run the application
 
+Start the API in one terminal and the Streamlit app in another, using the same
+virtual environment.
+
 ```bash
-python app.py
+python -m uvicorn api:app --host 127.0.0.1 --port 8000
 ```
 
-The local address will be displayed in the terminal after the application
-starts.
+```bash
+python -m streamlit run app.py
+```
+
+For separate deployments, set `ECOSENTIA_API_URL` on the Streamlit host to the
+deployed API base URL.
 
 ---
 
 ## Configuration and API Use
 
-The Checkpoint may access external literature services, including PubMed and
-OpenAlex.
+The Checkpoint accesses PubMed, Europe PMC, OpenAlex and Crossref. Optional API
+settings include `ECOSENTIA_EMAIL`, `NCBI_API_KEY`, `OPENALEX_API_KEY` and
+`ECOSENTIA_MAX_WORKERS`. Existing integrations can send `source: "Both"` for
+PubMed and OpenAlex. The multi-lens endpoint accepts `sources` and `lenses`
+lists to scope the audit.
 
 Users should:
 
@@ -669,7 +611,9 @@ accountable human judgment.**
 
 </div>
 
-## How Ecosentia Work
+## Previous Checkpoint Walkthrough
+
+These recordings show the version 0.5 interface. The current steps are in the [Checkpoint Workflow](#checkpoint-workflow).
 
 ### for more examination click [this link](https://huggingface.co/spaces/sogi23/EcoSentia) and do following steps mentioned below:
 
