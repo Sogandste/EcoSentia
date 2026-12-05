@@ -296,13 +296,13 @@ def build_snapshot(records: list[dict], sources: dict, claim: str, lens: str, li
     ranked.sort(key=lambda record: (-record["score"], record["title"].casefold()))
     unavailable = sum(result["status"] == "unavailable" for result in sources.values())
     if unavailable and unavailable == len(sources):
-        status, summary = "unavailable", "The selected sources could not be reached or read. Retry the scan."
+        status, summary = "unavailable", "The search failed for every selected database. Try again."
     elif unavailable:
-        status, summary = "partial", "Some sources were unavailable. Review the coverage before interpreting this scan."
+        status, summary = "partial", "Some databases didn’t complete the search. Check which ones below."
     elif not ranked:
-        status, summary = "no_results", "The selected sources returned no records. Try a broader query or other sources."
+        status, summary = "no_results", "The selected databases found no records. Try a broader query or different databases."
     else:
-        status, summary = "complete", "Screen the retrieved titles and abstracts for relevance to the specific claim."
+        status, summary = "complete", "The selected databases completed the search."
     snapshot = SnapshotModel(
         combined_count=len(ranked),
         direct_hits=sum(record["is_direct_hit"] for record in ranked),

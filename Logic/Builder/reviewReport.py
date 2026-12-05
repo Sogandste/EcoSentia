@@ -80,7 +80,7 @@ def report_html(report: dict) -> str:
         patterns = " ".join(
             flag["explanation"] for flag in item["detected_biases"] if flag["bias"] != "No Strong Pattern Detected"
         )
-        expert = "<p><strong>Qualified specialist review required for safety decisions.</strong></p>" if item["expert_review_required"] else ""
+        expert = "<p><strong>Have a qualified specialist review safety decisions.</strong></p>" if item["expert_review_required"] else ""
         screening.append(f"""
         <section>
         <h3>{text(item["label"])}</h3>
@@ -88,11 +88,11 @@ def report_html(report: dict) -> str:
         <p><strong>Stronger evidence</strong> · {text(item["stronger_evidence"])}</p>
         <p><strong>Weaker evidence</strong> · {text(item["weaker_evidence"])}</p>
         <p>{text(item["boundary"])}</p>
-        <p><strong>Candidate text matches</strong> · {candidates or "None in this scan"}</p>
+        <p><strong>Papers with matching terms</strong> · {candidates or "None in this search"}</p>
         <p><strong>Uncertainty</strong> · {text(item["uncertainty"])}</p>
         <p>{text(patterns)}</p><ul>{steps}</ul>
         <p><strong>Researcher’s assessment</strong> · {text(review["assessment"])}</p>
-        <p><strong>Inspected references</strong> · {text(inspected or "None recorded")}</p>
+        <p><strong>Papers the researcher read</strong> · {text(inspected or "None recorded")}</p>
         <p class="notes">{text(review["notes"])}</p>
         </section>""")
     bibliography = "".join(
@@ -121,14 +121,14 @@ section{{border-bottom:1px solid #a9bcb4;padding:.5rem 0}} .notes{{white-space:p
 <h1>{text(report["title"])}</h1>
 <p>{text(report["scanned_at_utc"])} · {text(report["pathway"])}</p>
 <h2>Design claim</h2><p>{text(report["claim"])}</p><ul>{inputs}</ul>
-<h2>Search and coverage</h2><p>{text(report["query"])}</p><p>{text(report["retrieval_summary"])}</p>{sources}
-<h2>Claim-to-evidence review</h2>
-<p>EcoSentia screens text for topical relevance. Experimental validation and expert decisions require human assessment.</p>
+<h2>What the search found</h2><p>{text(report["query"])}</p><p>{text(report["retrieval_summary"])}</p>{sources}
+<h2>Review by lens</h2>
+<p>EcoSentia matches words in titles and abstracts. The researcher checks whether the studies tested the design claim.</p>
 {"".join(screening)}
 <h2>Trade-offs and next decision</h2>
 <p class="notes">{text(report["tradeoffs"] or "No trade-offs recorded.")}</p>
 <p class="notes">{text(report["next_decision"] or "No decision recorded.")}</p>
-<h2>Retrieved references</h2><ol>{bibliography}</ol>
+<h2>Papers found</h2><ol>{bibliography}</ol>
 </body></html>"""
 
 
