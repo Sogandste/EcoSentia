@@ -50,10 +50,9 @@ def bind(storage: dict, field: str, prefix: str) -> dict:
 def claim_fields(panel: str, state: dict) -> dict:
     data = state["inputs"]
     prefix = f"claim_{panel}"
-    st.header("1. Frame the claim")
-    st.caption("State the link you want to examine between a biological trait and a measurable design function.")
+    st.header("1. Write the claim")
     choices = ["Start with your own claim", *WORKED_EXAMPLES]
-    example = st.selectbox("Worked examples and exercises", choices, key=f"{prefix}_example")
+    example = st.selectbox("Examples and exercises", choices, key=f"{prefix}_example")
     if example in WORKED_EXAMPLES:
         case = WORKED_EXAMPLES[example]
         if st.button("Load example", key=f"{prefix}_load"):
@@ -66,16 +65,15 @@ def claim_fields(panel: str, state: dict) -> dict:
     st.radio("Starting point", tuple(PATHWAYS), format_func=PATHWAYS.__getitem__,
              horizontal=True, **bind(data, "pathway", prefix))
     if data["pathway"] == "challenge_to_biology":
-        st.caption("Write the design challenge as a function, then propose a biological candidate. "
-                   "Record an unknown candidate as a gap to investigate.")
+        st.caption("Describe what the design needs to do. Name a biological model if you have one.")
     else:
-        st.caption("Start with an observed trait. State which function could transfer and under which conditions.")
-    st.text_area("Design claim", placeholder="Describe the biological model, target design and expected function.",
+        st.caption("Start with a trait you observed. Describe what it could do in the design and under what conditions.")
+    st.text_area("Design claim", placeholder="Describe what the design borrows from biology and what you expect it to do.",
                  height=110, max_chars=4000, **bind(data, "claim", prefix))
-    with st.expander("Biological translation and search preset"):
+    with st.expander("Biological model and search terms"):
         st.selectbox("Preset", tuple(PRESETS), format_func=PRESETS.__getitem__, **bind(data, "preset", prefix))
-        st.caption("Choose Custom for most claims. Fog and extracellular-vesicle presets supply search synonyms "
-                   "when those domains match your claim. Your entries take precedence.")
+        st.caption("Use the fog or extracellular vesicle preset to start with terms for that topic. "
+                   "Type your own model or function to replace those preset terms. Use Custom for other topics.")
         left, right = st.columns(2)
         with left:
             st.text_input("Biological model", placeholder="e.g. lotus leaf", max_chars=240,
@@ -85,7 +83,7 @@ def claim_fields(panel: str, state: dict) -> dict:
         with right:
             st.text_input("Target function", placeholder="e.g. particle removal", max_chars=240,
                           **bind(data, "target_function", prefix))
-            st.text_input("Design operating conditions", placeholder="e.g. outdoors under rain and dust", max_chars=240,
+            st.text_input("Operating conditions", placeholder="e.g. outdoors in rain and dust", max_chars=240,
                           **bind(data, "application_context", prefix))
         st.text_input("Terms to exclude from Boolean searches", max_chars=240,
                       **bind(data, "exclude_terms", prefix))
@@ -110,18 +108,18 @@ def post_scan(payload: dict) -> dict:
             raise ValueError("Unexpected response.")
         return result
     except requests.Timeout as exc:
-        raise RuntimeError("The scan did not finish in time. Retry or select fewer sources.") from exc
+        raise RuntimeError("The search timed out. Try again with fewer databases.") from exc
     except requests.HTTPError as exc:
         status = exc.response.status_code
         message = (
-            "The literature service is busy. Wait a few seconds and retry." if status == 503
-            else f"The scan API returned HTTP {status}. Check the search settings and retry."
+            "The search service is busy. Wait a few seconds, then try again." if status == 503
+            else f"The scan failed (HTTP {status}). Check your search settings and try again."
         )
         raise RuntimeError(message) from exc
     except requests.RequestException as exc:
-        raise RuntimeError("The EcoSentia API is unreachable. Check the service and retry.") from exc
+        raise RuntimeError("EcoSentia couldn’t reach its search API. Check that the API is running, then try again.") from exc
     except (ValueError, AttributeError) as exc:
-        raise RuntimeError("The scan API did not return an audit. Check that the frontend and API versions match.") from exc
+        raise RuntimeError("The search API returned an unexpected response. Check that the app and API versions match.") from exc
 
 
 def render_source_status(snapshot: dict) -> None:
@@ -129,7 +127,7 @@ def render_source_status(snapshot: dict) -> None:
         "complete": st.caption, "no_results": st.info, "partial": st.warning, "unavailable": st.error,
     }
     show[snapshot["retrieval_status"]](snapshot["summary"])
-    with st.expander("Source coverage and queries", expanded=snapshot["retrieval_status"] in ("partial", "unavailable")):
+    with st.expander("Results by database", expanded=snapshot["retrieval_status"] in ("partial", "unavailable")):
         labels = {"ok": "Retrieved", "no_results": "No results", "unavailable": "Unavailable"}
         for source, status in snapshot["source_results"].items():
             st.markdown(f"**{source}** · {labels[status['status']]} · {status['count']} records")
@@ -147,28 +145,27 @@ def pool_table(audit: dict) -> tuple[dict, dict]:
     }
     if records:
         st.markdown(table(
-            ["Reference", "Indexed in · type", "Shared claim terms", "Matching lens terms"],
+            ["Reference", "Database and publication type", "Shared claim terms", "Matching lenses"],
             [
                 [
                     f"<strong>{numbers[ref]}</strong> · {reference_link(record)} "
                     f'<span class="es-muted">{text(record["year"] or "")}</span>',
                     text(f'{", ".join(record["sources"])} · {record["publication_type"] or "type unavailable"}'),
                     text(", ".join(record["matched_claim_terms"]) or "—"),
-                    text(lenses[ref] or "Screen manually"),
+                    text(lenses[ref] or "Check the paper"),
                 ]
                 for ref, record in records.items()
             ],
         ), unsafe_allow_html=True)
-        st.caption("Lens matches use words in the title or abstract. The table shows retrieval and source metadata. "
-                   "Use the full paper to judge credibility and applicability.")
+        st.caption("Matches come from the title or abstract. Read the paper to see if the results apply to your design.")
     return records, numbers
 
 
 def lens_review(panel: str, state: dict, audit: dict, records: dict, numbers: dict) -> None:
     st.header("3. Review the lenses")
-    st.caption("Follow candidate passages, check the research methods, and record what the evidence permits you to conclude.")
+    st.caption("Read the matching papers and record what they support.")
     matrix = audit["lens_matrix"]
-    with st.expander("Review all lens questions"):
+    with st.expander("All lens questions"):
         st.markdown(table(
             ["Lens", "Question", "Records sharing claim and lens terms", "Your assessment"],
             [[text(entry["label"]), text(entry["question"]),
@@ -183,19 +180,19 @@ def lens_review(panel: str, state: dict, audit: dict, records: dict, numbers: di
         show_criteria(lens)
         st.caption(item["uncertainty"])
         if item["expert_review_required"]:
-            st.warning("Safety decisions require confirmation from a qualified specialist. Record who will review it and what they need to check.")
+            st.warning("Have a qualified specialist review safety decisions. Write down who will review them and what they should check.")
         if item["evidence_ids"]:
             ref = st.selectbox(
-                "Candidate passage", item["evidence_ids"],
+                "Paper to review", item["evidence_ids"],
                 format_func=lambda ref: f"{numbers[ref]} · {records[ref]['title']}",
                 key=f"passage_{panel}_{state['signature']}_{lens}",
             )
             record = records[ref]
             st.markdown(reference_link(record), unsafe_allow_html=True)
             st.caption("Shared lens terms · " + ", ".join(item["evidence_matches"][ref]))
-            with st.expander("Read retrieved abstract", expanded=True):
-                st.text(record["abstract"] or "Abstract unavailable from the selected sources. Open the reference to inspect it.")
-        with st.expander("Critical questions and next actions", expanded=True):
+            with st.expander("Abstract", expanded=True):
+                st.text(record["abstract"] or "The databases didn’t return an abstract. Open the paper to read it.")
+        with st.expander("What to check next", expanded=True):
             for flag in item["detected_biases"]:
                 if flag["bias"] != "No Strong Pattern Detected":
                     st.write(flag["explanation"])
@@ -204,16 +201,16 @@ def lens_review(panel: str, state: dict, audit: dict, records: dict, numbers: di
 
     review = state["reviews"].setdefault(lens, {"assessment": JUDGMENTS[0], "refs": [], "notes": ""})
     prefix = f"human_{panel}_{state['signature']}_{lens}"
-    st.selectbox("Your reading of the evidence", JUDGMENTS, **bind(review, "assessment", prefix))
+    st.selectbox("Your assessment", JUDGMENTS, **bind(review, "assessment", prefix))
     st.multiselect("References you inspected", tuple(records),
                    format_func=lambda ref: f"{numbers[ref]} · {records[ref]['title']}",
                    **bind(review, "refs", prefix))
     st.text_area("Your evidence and reasoning",
-                 placeholder="Cite a passage or figure. Record the comparator, conditions, uncertainty and any opposing result.",
+                 placeholder="Cite a passage or figure. Note what the study compared, under which conditions, and what remains uncertain.",
                  **bind(review, "notes", prefix))
 
-    with st.expander("Questions to use in another AI tool or as a reading worksheet"):
-        st.caption("Copy a template into an external AI assistant, or answer it yourself. EcoSentia does not run these prompts.")
+    with st.expander("Prompts and reading worksheets"):
+        st.caption("Answer these questions yourself or copy them into an external AI assistant.")
         relevant = [records[ref] for ref in item["evidence_ids"]]
         prompts = build_evidence_aware_prompts(
             audit["inputs"]["preset"], lens, audit["claim"], audit["query_text"],
@@ -228,21 +225,20 @@ def lens_review(panel: str, state: dict, audit: dict, records: dict, numbers: di
 
 
 def export_review(panel: str, audit: dict, state: dict) -> None:
-    st.header("4. Export your reasoning")
-    st.caption("Bring the claim, source coverage, lens criteria and your review into a report.")
+    st.header("4. Save your review")
     prefix = f"summary_{panel}_{state['signature']}"
     summary = state["review_summary"]
-    st.text_area("Conflicts and trade-offs across lenses",
+    st.text_area("Conflicts and trade-offs",
                  placeholder="Which findings disagree? Which trade-off matters most, and why?",
                  **bind(summary, "tradeoffs", prefix))
     st.text_area("Next decision and who needs to verify it",
-                 placeholder="e.g. Inspect the prototype’s comparator before changing the design.",
+                 placeholder="e.g. Check what the researchers compared the prototype against before changing the design.",
                  **bind(summary, "next_decision", prefix))
     report = build_report(audit, state, PATHWAYS[audit["pathway"]])
     files = [
         ("Printable report", report_html(report), "html", "text/html"),
         ("Evidence table", report_csv(report), "csv", "text/csv"),
-        ("Full audit data", json.dumps(report, indent=2, ensure_ascii=False), "json", "application/json"),
+        ("Full review (JSON)", json.dumps(report, indent=2, ensure_ascii=False), "json", "application/json"),
     ]
     for column, (label, content, extension, mime) in zip(st.columns(3), files):
         column.download_button(label, content, f"ecosentia-{panel.lower()}.{extension}", mime,
@@ -251,21 +247,21 @@ def export_review(panel: str, audit: dict, state: dict) -> None:
 
 def render_workflow(panel: str, state: dict) -> None:
     inputs = claim_fields(panel, state)
-    st.header("2. Screen the literature")
-    st.caption("Retrieve one pool of references for this claim, then examine it through the lenses you select.")
+    st.header("2. Search the literature")
+    st.caption("Run one search for all the lenses you choose.")
     settings = state.setdefault("settings", {"sources": list(SOURCES), "lenses": ALL_LENSES.copy(), "limit": 5})
     sources = st.multiselect("Literature sources", SOURCES, **bind(settings, "sources", f"settings_{panel}"))
-    lenses = st.multiselect("Lenses to include in this audit", ALL_LENSES,
+    lenses = st.multiselect("Lenses to review", ALL_LENSES,
                             format_func=lambda key: LENSES[key][0], **bind(settings, "lenses", f"settings_{panel}"))
     with st.expander("Search and lens settings"):
-        st.caption("PubMed covers biomedical literature. Europe PMC includes life-science abstracts and preprints. "
-                   "OpenAlex searches across disciplines. Crossref adds bibliographic records and may omit abstracts.")
+        st.caption("PubMed covers biomedicine. Europe PMC includes life science papers and preprints. "
+                   "OpenAlex covers many fields. Crossref returns citation records, some with abstracts.")
         limit = st.slider("Maximum records per source", 1, 15, **bind(settings, "limit", f"settings_{panel}"))
         selected_lens = st.selectbox("Preview a lens", ALL_LENSES, format_func=lambda key: LENSES[key][0],
                                      key=f"lens_preview_{panel}")
         show_criteria(selected_lens)
     if not inputs["claim"]:
-        st.info("Enter a design claim or load an example to prepare a search.")
+        st.info("Write a claim or load an example to start a search.")
         return
 
     query_inputs = {key: value for key, value in inputs.items() if key != "pathway"}
@@ -274,10 +270,10 @@ def render_workflow(panel: str, state: dict) -> None:
         generated = build_refined_query(project="", lens="mechanism", **query_inputs)
         state["query_id"] = query_id
         state["query"] = {"query": generated[:1500]}
-    with st.expander("Inspect or edit the search query"):
+    with st.expander("View or edit the query"):
         st.text_area("Search query", max_chars=1500, **bind(state["query"], "query", f"query_{panel}_{query_id}"))
-        st.caption("Start with the model and function. Add mechanism or context terms to narrow the search if needed. "
-                   "Crossref receives a keyword search. The report records the query each provider received.")
+        st.caption("Start with the model and function. Add mechanism or context terms to narrow the search. "
+                   "Crossref uses keywords. The report shows the query sent to each database.")
 
     payload = {
         **inputs, "query_text": state["query"]["query"].strip(), "sources": sources,
@@ -286,15 +282,15 @@ def render_workflow(panel: str, state: dict) -> None:
     signature = _signature(payload)
     previous = state.get("audit") if state.get("signature") == signature else None
     if not sources or not lenses or not payload["query_text"]:
-        st.caption("Select at least one source and lens, and provide a search query.")
+        st.caption("Choose at least one database and one lens, and enter a query.")
     label = "Run evidence scan" if previous is None else "Run evidence scan again"
     if st.button(label, type="primary", key=f"run_{panel}",
                  disabled=not (sources and lenses and payload["query_text"])):
         try:
-            with st.spinner("Querying selected sources and preparing the lens review…"):
+            with st.spinner("Searching the selected databases…"):
                 result = post_scan(payload)
             if previous and previous["snapshot"]["top_records"] and result["snapshot"]["retrieval_status"] == "unavailable":
-                st.warning("The new scan could not retrieve sources. Your previous results and review remain available.")
+                st.warning("The new search failed. You’re viewing your previous results and notes.")
                 render_source_status(result["snapshot"])
             else:
                 result["scanned_at_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -303,7 +299,7 @@ def render_workflow(panel: str, state: dict) -> None:
                 if previous:
                     previous_ids = {record["id"] for record in previous["snapshot"]["top_records"]}
                     if current_ids != previous_ids:
-                        st.info("The reference set changed. Recheck the references you marked as inspected.")
+                        st.info("The search returned a different set of papers. Check which papers you marked as read.")
                         for lens, review in state["reviews"].items():
                             review["refs"] = [ref for ref in review["refs"] if ref in current_ids]
                             key = f"human_{panel}_{signature}_{lens}_refs"

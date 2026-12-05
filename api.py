@@ -59,7 +59,7 @@ def _query(payload: EvidencePayload) -> str:
 def _retrieve(payload: EvidencePayload, query: str) -> tuple[list[dict], dict]:
     if not _scan_slots.acquire(blocking=False):
         raise HTTPException(
-            status_code=503, detail="The literature service is busy. Wait a few seconds and retry.",
+            status_code=503, detail="The search service is busy. Wait a few seconds, then try again.",
             headers={"Retry-After": "3"},
         )
     try:
@@ -75,14 +75,14 @@ def _analyse(payload: EvidencePayload, lens: str, query: str, snapshot: Snapshot
         if record.matched_lens_terms and record.matched_claim_terms
     ]
     uncertainty = (
-        "Text contains terms from the claim and this lens. Check the study design, measurements, comparators "
-        "and applicability in the article."
+        "The title or abstract shares terms with your claim and this lens. Read the paper. Check what the "
+        "researchers measured, what they compared, and whether the results apply to your design."
         if screened else
-        "No record in the reviewed set shares terms with both the claim and this lens. Screen the full pool "
-        "or run a dedicated search using the lens question."
+        "None of the results matched terms from both the claim and this lens. Check the full list of papers "
+        "or try a search focused on this lens."
     )
     if snapshot.retrieval_status in ("unavailable", "partial"):
-        uncertainty += " Source coverage was incomplete."
+        uncertainty += " Some databases didn’t complete the search."
     next_steps = []
     missing = [
         label for value, label in (
@@ -92,10 +92,10 @@ def _analyse(payload: EvidencePayload, lens: str, query: str, snapshot: Snapshot
         ) if not value
     ]
     if missing:
-        next_steps.append(f"Write down the {', '.join(missing)} explicitly or mark each unknown.")
+        next_steps.append(f"Fill in what you know and note what’s missing ({', '.join(missing)}).")
     if screened:
         next_steps.append(
-            f"Open “{screened[0].title}”. Record the relevant passage, what was measured and the conditions."
+            f"Open “{screened[0].title}”. Cite a passage and record what the researchers measured and under what conditions."
         )
     next_steps.append(action)
     return LensMatrixEntry(
